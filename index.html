@@ -1,0 +1,555 @@
+import { useState, useEffect, useCallback, useRef } from 'react'
+import {
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
+  PieChart, Pie, Cell, Legend
+} from 'recharts'
+import {
+  Upload, Ship, AlertTriangle, CheckCircle2, Clock,
+  ChevronDown, ChevronUp, X, RefreshCw, Filter,
+  TrendingUp, FileSpreadsheet, Anchor
+} from 'lucide-react'
+
+// ─── CONFIG ───────────────────────────────────────────────────────────────────
+// Replace with your Render backend URL after deploying
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+
+const PRIORITY_COLORS = { '1': '#d94f3d', '2': '#c8973a', '3': '#3b7dd8' }
+const STATUS_COLORS = { Submitted: '#d94f3d', Completed: '#2e9e6b', Cancelled: '#6b7280', Create: '#c8973a' }
+const VESSEL_COLORS = ['#c8973a', '#3b7dd8', '#2e9e6b', '#9b59b6']
+
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
+function StatCard({ label, value, sub, color = 'var(--gold)' }) {
+  return (
+    <div className="card p-4 flex flex-col gap-1 animate-fadeUp">
+      <div className="text-xs uppercase tracking-widest" style={{ color: 'var(--text-muted)' }}>{label}</div>
+      <div className="font-display text-4xl" style={{ color }}>{value}</div>
+      {sub && <div className="text-xs" style={{ color: 'var(--text-muted)' }}>{sub}</div>}
+    </div>
+  )
+}
+
+function Badge({ status }) {
+  const cls = {
+    Submitted: 'badge-submitted',
+    Completed: 'badge-completed',
+    Cancelled: 'badge-cancelled',
+    Create: 'badge-submitted',
+  }[status] || 'badge-cancelled'
+  return (
+    <span className={`${cls} text-xs px-2 py-0.5 rounded-sm font-mono`}>{status}</span>
+  )
+}
+
+function PriorityChip({ p }) {
+  const cls = { 1: 'p1', 2: 'p2', 3: 'p3' }[p] || ''
+  return <span className={`${cls} text-xs px-2 py-0.5 rounded-sm font-mono font-medium`}>P{p}</span>
+}
+
+const CustomTooltip = ({ active, payload, label }) => {
+  if (!active || !payload?.length) return null
+  return (
+    <div className="card p-3 text-xs shadow-xl">
+      <div className="font-medium mb-1" style={{ color: 'var(--gold)' }}>{label}</div>
+      {payload.map((p, i) => (
+        <div key={i} className="flex gap-2 items-center">
+          <span style={{ color: p.fill }}>{p.name}:</span>
+          <span className="font-mono font-medium">{p.value}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// ─── UPLOAD PANEL ─────────────────────────────────────────────────────────────
+function UploadPanel({ onUploaded }) {
+  const [dragging, setDragging] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
+  const inputRef = useRef()
+
+  const handleFile = async (file) => {
+    if (!file) return
+    setLoading(true)
+    setError(null)
+    const fd = new FormData()
+    fd.append('file', file)
+    try {
+      const res = await fetch(`${API_BASE}/upload`, { method: 'POST', body: fd })
+      if (!res.ok) throw new Error((await res.json()).detail || 'Upload failed')
+      await onUploaded()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const onDrop = useCallback((e) => {
+    e.preventDefault()
+    setDragging(false)
+    handleFile(e.dataTransfer.files[0])
+  }, [])
+
+  return (
+    <div className="card p-8 flex flex-col items-center gap-6">
+      <div className="flex flex-col items-center gap-2">
+        <Anchor size={32} style={{ color: 'var(--gold)' }} />
+        <h2 className="font-display text-3xl tracking-wider" style={{ color: 'var(--gold)' }}>
+          GCPB DEFECT DASHBOARD
+        </h2>
+        <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
+          Upload an Excel workbook to populate the dashboard
+        </p>
+      </div>
+
+      <div
+        className={`upload-zone w-full max-w-md rounded p-10 flex flex-col items-center gap-3 ${dragging ? 'drag-over' : ''}`}
+        onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={onDrop}
+        onClick={() => inputRef.current?.click()}
+      >
+        <input ref={inputRef} type="file" accept=".xlsx,.xls" className="hidden"
+          onChange={(e) => handleFile(e.target.files[0])} />
+        {loading ? (
+          <RefreshCw size={28} className="animate-spin" style={{ color: 'var(--gold)' }} />
+        ) : (
+          <Upload size={28} style={{ color: 'var(--gold)' }} />
+        )}
+        <div className="text-center">
+          <div className="font-medium">{loading ? 'Processing…' : 'Drop Excel file here'}</div>
+          <div className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+            .xlsx or .xls · Each sheet = one vessel
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <div className="flex items-center gap-2 text-sm" style={{ color: '#f07060' }}>
+          <AlertTriangle size={14} /> {error}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── VESSEL CARD ──────────────────────────────────────────────────────────────
+function VesselCard({ vessel, data, colorIdx }) {
+  const [expanded, setExpanded] = useState(false)
+  const [statusFilter, setStatusFilter] = useState('All')
+  const [priorityFilter, setPriorityFilter] = useState('All')
+
+  const color = VESSEL_COLORS[colorIdx % VESSEL_COLORS.length]
+
+  const priorityData = [1, 2, 3].map(p => ({
+    name: `P${p}`, value: data.byPriority?.[String(p)] || 0
+  }))
+
+  const statusData = Object.entries(data.byStatus || {}).map(([k, v]) => ({
+    name: k, value: v, fill: STATUS_COLORS[k] || '#6b7280'
+  }))
+
+  const systemData = Object.entries(data.bySystem || {})
+    .slice(0, 8)
+    .map(([k, v]) => ({ name: k.length > 20 ? k.slice(0, 18) + '…' : k, value: v }))
+
+  const filteredDefects = (data.defects || []).filter(d => {
+    const okStatus = statusFilter === 'All' || d.status === statusFilter
+    const okPriority = priorityFilter === 'All' || String(d.priority) === priorityFilter
+    return okStatus && okPriority
+  })
+
+  const submitted = data.byStatus?.Submitted || 0
+  const completed = data.byStatus?.Completed || 0
+  const completionPct = data.total ? Math.round((completed / data.total) * 100) : 0
+
+  return (
+    <div className="card animate-fadeUp" style={{ borderTopColor: color, borderTopWidth: 2 }}>
+      {/* Header */}
+      <div className="p-5 flex items-start justify-between">
+        <div className="flex items-center gap-3">
+          <Ship size={20} style={{ color }} />
+          <div>
+            <div className="font-display text-2xl tracking-wide" style={{ color }}>
+              {vessel.toUpperCase()}
+            </div>
+            <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+              {data.total} defects recorded
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-4">
+          {/* Completion ring */}
+          <div className="relative w-12 h-12">
+            <svg viewBox="0 0 36 36" className="w-12 h-12 -rotate-90">
+              <circle cx="18" cy="18" r="15.9" fill="none" stroke="var(--navy-light)" strokeWidth="3" />
+              <circle cx="18" cy="18" r="15.9" fill="none" stroke={color}
+                strokeWidth="3"
+                strokeDasharray={`${completionPct} ${100 - completionPct}`}
+                strokeLinecap="round" />
+            </svg>
+            <div className="absolute inset-0 flex items-center justify-center font-mono text-xs font-medium">
+              {completionPct}%
+            </div>
+          </div>
+          <button
+            onClick={() => setExpanded(!expanded)}
+            className="p-1.5 rounded transition-colors hover:bg-white/5"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {expanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+          </button>
+        </div>
+      </div>
+
+      {/* Stats row */}
+      <div className="grid grid-cols-3 border-t" style={{ borderColor: 'var(--border)' }}>
+        {[
+          { label: 'Submitted', value: submitted, color: '#f07060' },
+          { label: 'Completed', value: completed, color: '#4dd49a' },
+          { label: 'Priority 1', value: data.byPriority?.['1'] || 0, color: '#d94f3d' },
+        ].map(({ label, value, color: c }) => (
+          <div key={label} className="p-3 text-center border-r last:border-r-0" style={{ borderColor: 'var(--border)' }}>
+            <div className="font-display text-2xl" style={{ color: c }}>{value}</div>
+            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>{label}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Charts */}
+      <div className="grid grid-cols-2 gap-0 border-t" style={{ borderColor: 'var(--border)' }}>
+        {/* Priority bar */}
+        <div className="p-4 border-r" style={{ borderColor: 'var(--border)' }}>
+          <div className="text-xs uppercase tracking-widest mb-3" style={{ color: 'var(--text-muted)' }}>By Priority</div>
+          <ResponsiveContainer width="100%" height={100}>
+            <BarChart data={priorityData} barSize={24}>
+              <XAxis dataKey="name" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
+              <YAxis hide />
+              <Tooltip content={<CustomTooltip />} />
+              <Bar dataKey="value" radius={[2, 2, 0, 0]}>
+                {priorityData.map((_, i) => (
+                  <Cell key={i} fill={PRIORITY_COLORS[String(i + 1)]} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+
+        {/* Status pie */}
+        <div className="p-4">
+          <div className="text-xs uppercase tracking-widest mb-3" style={{ color: 'var(--text-muted)' }}>By Status</div>
+          <ResponsiveContainer width="100%" height={100}>
+            <PieChart>
+              <Pie data={statusData} cx="50%" cy="50%" outerRadius={40} dataKey="value" nameKey="name">
+                {statusData.map((entry, i) => (
+                  <Cell key={i} fill={entry.fill} />
+                ))}
+              </Pie>
+              <Tooltip content={<CustomTooltip />} />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* Expanded section */}
+      {expanded && (
+        <div className="border-t" style={{ borderColor: 'var(--border)' }}>
+          {/* System breakdown */}
+          {systemData.length > 0 && (
+            <div className="p-4 border-b" style={{ borderColor: 'var(--border)' }}>
+              <div className="text-xs uppercase tracking-widest mb-3" style={{ color: 'var(--text-muted)' }}>
+                Top Systems Affected
+              </div>
+              <ResponsiveContainer width="100%" height={160}>
+                <BarChart data={systemData} layout="vertical" barSize={10}>
+                  <XAxis type="number" hide />
+                  <YAxis type="category" dataKey="name" width={140}
+                    tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <Tooltip content={<CustomTooltip />} />
+                  <Bar dataKey="value" fill={color} radius={[0, 2, 2, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+
+          {/* Defects table */}
+          <div className="p-4">
+            {/* Filters */}
+            <div className="flex items-center gap-3 mb-3 flex-wrap">
+              <div className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
+                <Filter size={12} /> Filters:
+              </div>
+              <div className="flex gap-1">
+                {['All', 'Submitted', 'Completed', 'Cancelled'].map(s => (
+                  <button key={s} onClick={() => setStatusFilter(s)}
+                    className={`text-xs px-2 py-1 rounded-sm border transition-colors ${statusFilter === s
+                      ? 'border-yellow-600 text-yellow-400 bg-yellow-900/20'
+                      : 'border-transparent text-gray-500 hover:text-gray-300'
+                    }`}>
+                    {s}
+                  </button>
+                ))}
+              </div>
+              <div className="flex gap-1">
+                {['All', '1', '2', '3'].map(p => (
+                  <button key={p} onClick={() => setPriorityFilter(p)}
+                    className={`text-xs px-2 py-1 rounded-sm border transition-colors ${priorityFilter === p
+                      ? 'border-yellow-600 text-yellow-400 bg-yellow-900/20'
+                      : 'border-transparent text-gray-500 hover:text-gray-300'
+                    }`}>
+                    {p === 'All' ? 'All P' : `P${p}`}
+                  </button>
+                ))}
+              </div>
+              <span className="text-xs ml-auto" style={{ color: 'var(--text-muted)' }}>
+                {filteredDefects.length} defects
+              </span>
+            </div>
+
+            {/* Table */}
+            <div className="overflow-x-auto" style={{ maxHeight: 320, overflowY: 'auto' }}>
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                    {['Form ID', 'Priority', 'Status', 'System', 'Description'].map(h => (
+                      <th key={h} className="text-left py-2 pr-4 font-medium uppercase tracking-wider"
+                        style={{ color: 'var(--text-muted)', fontSize: 10 }}>
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredDefects.slice(0, 100).map((d, i) => (
+                    <tr key={i} className="border-b hover:bg-white/3 transition-colors"
+                      style={{ borderColor: 'rgba(200,151,58,0.08)' }}>
+                      <td className="py-2 pr-4 font-mono" style={{ color: 'var(--text-muted)' }}>
+                        {d.formId?.replace('RD-PNG-', '') || '—'}
+                      </td>
+                      <td className="py-2 pr-4">
+                        {d.priority ? <PriorityChip p={d.priority} /> : '—'}
+                      </td>
+                      <td className="py-2 pr-4">
+                        <Badge status={d.status} />
+                      </td>
+                      <td className="py-2 pr-4 max-w-32 truncate" title={d.system}>
+                        {d.system}
+                      </td>
+                      <td className="py-2 max-w-xs truncate" title={d.description}
+                        style={{ color: 'var(--text-muted)' }}>
+                        {d.description}
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredDefects.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center" style={{ color: 'var(--text-muted)' }}>
+                        No defects match selected filters
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── FLEET OVERVIEW ───────────────────────────────────────────────────────────
+function FleetOverview({ vessels }) {
+  const vesselList = Object.entries(vessels)
+  const totalDefects = vesselList.reduce((s, [, d]) => s + d.total, 0)
+  const totalCompleted = vesselList.reduce((s, [, d]) => s + (d.byStatus?.Completed || 0), 0)
+  const totalP1 = vesselList.reduce((s, [, d]) => s + (d.byPriority?.['1'] || 0), 0)
+  const totalSubmitted = vesselList.reduce((s, [, d]) => s + (d.byStatus?.Submitted || 0), 0)
+
+  const fleetBar = vesselList.map(([name, d], i) => ({
+    name: name.split(' ').slice(-1)[0], // Last word
+    Submitted: d.byStatus?.Submitted || 0,
+    Completed: d.byStatus?.Completed || 0,
+    fill: VESSEL_COLORS[i % VESSEL_COLORS.length],
+  }))
+
+  return (
+    <div className="space-y-4">
+      {/* Stats row */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <StatCard label="Total Defects" value={totalDefects} sub="Across all vessels" />
+        <StatCard label="Priority 1" value={totalP1} color="#d94f3d" sub="Critical defects" />
+        <StatCard label="Submitted" value={totalSubmitted} color="#f07060" sub="Awaiting action" />
+        <StatCard label="Completed" value={totalCompleted} color="#4dd49a" sub="Resolved" />
+      </div>
+
+      {/* Fleet comparison chart */}
+      <div className="card p-5">
+        <div className="text-xs uppercase tracking-widest mb-4" style={{ color: 'var(--text-muted)' }}>
+          Fleet Comparison — Submitted vs Completed
+        </div>
+        <ResponsiveContainer width="100%" height={180}>
+          <BarChart data={fleetBar} barGap={4}>
+            <XAxis dataKey="name" tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
+              axisLine={false} tickLine={false} />
+            <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} />
+            <Tooltip content={<CustomTooltip />} />
+            <Bar dataKey="Submitted" fill="#d94f3d" radius={[2, 2, 0, 0]} barSize={28} />
+            <Bar dataKey="Completed" fill="#2e9e6b" radius={[2, 2, 0, 0]} barSize={28} />
+            <Legend formatter={(v) => <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{v}</span>} />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  )
+}
+
+// ─── MAIN APP ─────────────────────────────────────────────────────────────────
+export default function App() {
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [activeVessel, setActiveVessel] = useState('All')
+  const [error, setError] = useState(null)
+
+  const fetchData = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/data`)
+      if (!res.ok) throw new Error('Failed to fetch')
+      const json = await res.json()
+      setData(json)
+    } catch (e) {
+      setError('Cannot connect to backend. Make sure the API is running.')
+      setData(null)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { fetchData() }, [fetchData])
+
+  const vessels = data?.vessels || {}
+  const vesselNames = Object.keys(vessels)
+  const hasData = vesselNames.length > 0
+
+  return (
+    <div style={{ minHeight: '100vh', background: 'var(--navy)' }}>
+      {/* Top nav */}
+      <header style={{
+        background: 'var(--navy-mid)',
+        borderBottom: '1px solid var(--border)',
+        position: 'sticky', top: 0, zIndex: 100
+      }}>
+        <div className="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <Anchor size={20} style={{ color: 'var(--gold)' }} />
+            <span className="font-display text-xl tracking-widest" style={{ color: 'var(--gold)' }}>
+              GCPB DEFECT DASHBOARD
+            </span>
+          </div>
+          <div className="flex items-center gap-4">
+            {data?.uploadedAt && (
+              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                <span className="font-mono">{data.filename}</span>
+                {' · '}
+                {new Date(data.uploadedAt).toLocaleString()}
+              </div>
+            )}
+            <button
+              onClick={fetchData}
+              className="p-1.5 rounded hover:bg-white/5 transition-colors"
+              style={{ color: 'var(--text-muted)' }}
+              title="Refresh"
+            >
+              <RefreshCw size={15} />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-6 py-8 space-y-8">
+        {loading && (
+          <div className="flex items-center justify-center py-24 gap-3" style={{ color: 'var(--text-muted)' }}>
+            <RefreshCw size={18} className="animate-spin" />
+            Connecting to dashboard…
+          </div>
+        )}
+
+        {error && !loading && (
+          <div className="card p-6 text-center space-y-3">
+            <AlertTriangle size={24} style={{ color: '#f07060', margin: '0 auto' }} />
+            <div style={{ color: '#f07060' }}>{error}</div>
+            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              Set <code className="font-mono bg-black/30 px-1 rounded">VITE_API_URL</code> to your deployed Render backend URL
+            </div>
+          </div>
+        )}
+
+        {!loading && !error && !hasData && (
+          <UploadPanel onUploaded={fetchData} />
+        )}
+
+        {!loading && hasData && (
+          <>
+            {/* Upload new file */}
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 flex-wrap">
+                {['All', ...vesselNames].map((v, i) => (
+                  <button
+                    key={v}
+                    onClick={() => setActiveVessel(v)}
+                    className="text-xs px-3 py-1.5 rounded-sm border transition-all font-medium"
+                    style={{
+                      borderColor: activeVessel === v ? 'var(--gold)' : 'var(--border)',
+                      color: activeVessel === v ? 'var(--gold)' : 'var(--text-muted)',
+                      background: activeVessel === v ? 'rgba(200,151,58,0.1)' : 'transparent',
+                    }}
+                  >
+                    {v === 'All' ? 'All Vessels' : v}
+                  </button>
+                ))}
+              </div>
+
+              {/* Upload button */}
+              <label className="flex items-center gap-2 text-xs px-3 py-1.5 rounded-sm border cursor-pointer hover:bg-white/5 transition-colors"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}>
+                <Upload size={13} />
+                Upload New File
+                <input type="file" accept=".xlsx,.xls" className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files[0]
+                    if (!file) return
+                    const fd = new FormData()
+                    fd.append('file', file)
+                    await fetch(`${API_BASE}/upload`, { method: 'POST', body: fd })
+                    await fetchData()
+                  }} />
+              </label>
+            </div>
+
+            {/* Fleet overview (all vessels) */}
+            {activeVessel === 'All' && <FleetOverview vessels={vessels} />}
+
+            {/* Vessel cards */}
+            <div className="space-y-4">
+              {vesselNames
+                .filter(v => activeVessel === 'All' || v === activeVessel)
+                .map((vessel, i) => (
+                  <VesselCard
+                    key={vessel}
+                    vessel={vessel}
+                    data={vessels[vessel]}
+                    colorIdx={i}
+                  />
+                ))}
+            </div>
+          </>
+        )}
+      </main>
+
+      {/* Footer */}
+      <footer className="text-center py-6 text-xs" style={{ color: 'var(--text-muted)', borderTop: '1px solid var(--border)' }}>
+        GCPB Defect Dashboard · Papua New Guinea Defence Force
+      </footer>
+    </div>
+  )
+}
